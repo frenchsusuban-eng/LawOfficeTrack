@@ -69,17 +69,16 @@ You need **Python 3.11 or newer** and **MySQL 8**.
 | Assistant | Clients, consultations, appointments, schedules. No financial records or Confidential cases |
 | Financial | Financial home page and reports only |
 
-## Screenshots
-
-*(Add screenshots here: login, home, client profile, payments, reports.)*
 
 ## Team
 
 | Name | Role | GitHub |
 |---|---|---|
-| [Name] | [e.g. Database design] | [@username] |
-| [Name] | [e.g. Interface] | [@username] |
-| [Name] | [e.g. Documentation and testing] | [@username] |
+| French Jay Susuban | Back-end, QA, Repo Moderator | frenchsusuban-eng |
+| John Vladimir Jimenez | Front-end | Kitseee|
+| Johnlie Aldevera | Database Lead | N\A |
+| Kent Aranas | Design Documentor/Tester | N\A |
+| Risen Nangcas | Paper Lead | N\A |
 
 ## Notes
 
