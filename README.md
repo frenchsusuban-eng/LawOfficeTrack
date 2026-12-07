@@ -77,7 +77,7 @@ You need **Python 3.11 or newer** and **MySQL 8**.
 | French Jay Susuban | Back-end, QA, Repo Moderator | frenchsusuban-eng |
 | John Vladimir Jimenez | Front-end | Kitseee|
 | Johnlie Aldevera | Database Lead | N\A |
-| Kent Aranas | Design Documentor/Tester | N\A |
+| Kent Aranas | Design Documentor/Tester | Kxnt-CrytpoNazi |
 | Risen Nangcas | Paper Lead | N\A |
 
 ## Notes
