@@ -60,6 +60,17 @@ def update(sql, params, table, record_id, details):
         st.error(f"Could not update: {e.msg}")
 
 
+def delete_row(sql, params, table, record_id, details):
+    """Delete a row and write the audit log (BR25)."""
+    try:
+        db.execute(sql, params)
+        db.audit(me()["user_id"], "DELETE", table, record_id, details)
+        st.success("Deleted.")
+        st.rerun()
+    except mysql.connector.Error as e:
+        st.error(f"Could not delete: {e.msg}")
+
+
 def client_options():
     rows = db.query("SELECT client_id, last_name, first_name FROM client ORDER BY last_name, first_name")
     return {f"{r['last_name']}, {r['first_name']} (#{r['client_id']})": r["client_id"] for r in rows}
@@ -167,7 +178,8 @@ def page_clients():
             last = c1.text_input("Last name")
             first = c2.text_input("First name")
             middle = c3.text_input("Middle name")
-            age = c1.number_input("Age", 0, 120, 30)
+            birthday = c1.date_input("Birthday", value=date(1990, 1, 1), min_value=date(1900, 1, 1),
+                                     max_value=date.today())
             contact = c2.text_input("Contact number")
             marital = c3.selectbox("Marital status", ["Single", "Married", "Widowed", "Separated"])
             address = st.text_input("Address")
@@ -175,15 +187,37 @@ def page_clients():
                 if not last.strip() or not first.strip():
                     st.error("Last name and first name are required.")
                 else:
-                    save("INSERT INTO client (last_name, first_name, middle_name, age, address, contact_no, "
+                    save("INSERT INTO client (last_name, first_name, middle_name, birthday, address, contact_no, "
                          "marital_status, created_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                         (last.strip(), first.strip(), middle.strip() or None, int(age), address.strip() or None,
+                         (last.strip(), first.strip(), middle.strip() or None, birthday, address.strip() or None,
                           contact.strip() or None, marital, me()["user_id"]), "client", "new client")
     term = st.text_input("Search by name")
     like = f"%{term}%"
-    show(db.query("SELECT client_id AS id, last_name, first_name, age, address, contact_no FROM client "
+    show(db.query("SELECT client_id AS id, last_name, first_name, birthday, "
+                  "TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age, address, contact_no FROM client "
                   "WHERE last_name LIKE %s OR first_name LIKE %s ORDER BY last_name, first_name", (like, like)),
          "No clients found.")
+    if is_owner():
+        with st.expander("Delete a client (only if the client has no other records)"):
+            cid = pick_client("Client to delete", "del_client")
+            if cid:
+                used = db.query(
+                    "SELECT (SELECT COUNT(*) FROM case_client WHERE client_id = %s) "
+                    "+ (SELECT COUNT(*) FROM consultation WHERE client_id = %s) "
+                    "+ (SELECT COUNT(*) FROM appointment WHERE client_id = %s) "
+                    "+ (SELECT COUNT(*) FROM service_availment WHERE client_id = %s) AS n",
+                    (cid, cid, cid, cid))[0]["n"]
+                if used:  # BR27: a client with records cannot be deleted
+                    st.warning(f"This client has {used} linked record(s) (cases, consultations, appointments or "
+                               "services), so the client cannot be deleted.")
+                else:
+                    sure = st.checkbox("Yes, delete this client", key="del_client_ok")
+                    if st.button("Delete client"):
+                        if sure:
+                            delete_row("DELETE FROM client WHERE client_id = %s", (cid,), "client", cid,
+                                       "client deleted")
+                        else:
+                            st.error("Tick the box to confirm.")
 
 
 def page_profile():
@@ -191,9 +225,11 @@ def page_profile():
     cid = pick_client("Choose a client", "prof_client")
     if cid is None:
         return
-    c = db.query("SELECT * FROM client WHERE client_id = %s", (cid,))[0]
+    c = db.query("SELECT *, TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age FROM client "
+                 "WHERE client_id = %s", (cid,))[0]
     st.subheader(f"{c['first_name']} {c['last_name']}")
-    st.write(" | ".join(str(x) for x in [f"Age {c['age']}" if c["age"] else "", c["marital_status"],
+    st.write(" | ".join(str(x) for x in [f"Age {c['age']}" if c["age"] is not None else "",
+                                         f"Born {c['birthday']}" if c["birthday"] else "", c["marital_status"],
                                          c["address"], c["contact_no"]] if x))
     conf = "" if is_owner() else " AND l.is_confidential = 0"
     names = ["Cases", "Consultations"] + (["Services and payments"] if is_owner() else [])
@@ -323,6 +359,16 @@ def page_appointments():
             if st.form_submit_button("Update status"):
                 update("UPDATE appointment SET status = %s WHERE appointment_id = %s", (new_status, ids),
                        "appointment", ids, "status changed")
+    if rows and is_owner():
+        with st.expander("Delete an appointment (for mistakes; use Cancelled for real cancellations)"):
+            rid = st.selectbox("Appointment id", [r["id"] for r in rows], key="del_appt")
+            sure = st.checkbox("Yes, delete it", key="del_appt_ok")
+            if st.button("Delete appointment"):
+                if sure:
+                    delete_row("DELETE FROM appointment WHERE appointment_id = %s", (rid,), "appointment", rid,
+                               "appointment deleted")
+                else:
+                    st.error("Tick the box to confirm.")
 
 
 def page_money():
@@ -338,19 +384,45 @@ def page_money():
             for r in db.query("SELECT l.case_id, l.case_number, l.title FROM legal_case l "
                               "JOIN case_client cc ON cc.case_id = l.case_id WHERE cc.client_id = %s", (cid,)):
                 cases[f"{r['case_number']} - {r['title']}"] = r["case_id"]
+            methods = {r["method_name"]: r["method_id"] for r in
+                       db.query("SELECT method_id, method_name FROM payment_method")}
+            # Outside the form, so the payment fields appear as soon as it is ticked
+            paid_now = st.checkbox("Paid in full today (also record the payment)", key="svc_paid_now")
             with st.form("svc", clear_on_submit=True):
                 service = st.selectbox("Service", list(services))
                 case = st.selectbox("Case (optional)", list(cases))
                 when = st.date_input("Date", date.today())
                 desc = st.text_input("Description (for notarial work, the type of act, e.g. Affidavit)")
                 fee = st.number_input("Fee (PHP)", min_value=0.0, step=50.0, format="%.2f")
-                has_due = st.checkbox("Set a due date for the balance")
-                due = st.date_input("Due date", date.today())
+                if paid_now:
+                    st.write("**Payment details** (the full fee is recorded as paid on the date above)")
+                    p1, p2 = st.columns(2)
+                    method = p1.selectbox("Method", list(methods))
+                    receipt = p2.text_input("Receipt number")
+                    ref = st.text_input("E-wallet reference number (optional)")
+                else:
+                    has_due = st.checkbox("Set a due date for the balance")
+                    due = st.date_input("Due date", date.today())
                 if st.form_submit_button("Save service"):
-                    save("INSERT INTO service_availment (client_id, case_id, service_id, availment_date, description, "
-                         "fee_amount, due_date, created_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                         (cid, cases[case], services[service], when, desc or None, round(fee, 2),
-                          due if has_due else None, me()["user_id"]), "service_availment", service)
+                    if paid_now and (fee <= 0 or not receipt.strip()):
+                        st.error("To record it as paid, enter a fee above 0 and a receipt number.")
+                    elif paid_now and db.query("SELECT 1 FROM payment WHERE receipt_no = %s", (receipt.strip(),)):
+                        st.error("That receipt number is already used.")
+                    elif not paid_now and has_due and due < when:
+                        st.error("The due date cannot be earlier than the service date.")
+                    else:
+                        new_id = save(
+                            "INSERT INTO service_availment (client_id, case_id, service_id, availment_date, "
+                            "description, fee_amount, due_date, created_by) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                            (cid, cases[case], services[service], when, desc or None, round(fee, 2),
+                             None if paid_now else (due if has_due else None), me()["user_id"]),
+                            "service_availment", service)
+                        if new_id and paid_now:
+                            save("INSERT INTO payment (availment_id, method_id, payment_date, amount, receipt_no, "
+                                 "reference_no, received_by) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                 (new_id, methods[method], when, round(fee, 2), receipt.strip(),
+                                  ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
 
     with t2:
         cid = pick_client("Client", "pay_client")
@@ -402,6 +474,20 @@ def page_money():
                          "recorded_by) VALUES (%s, %s, %s, %s, %s, %s)",
                          (cats[cat], day, desc or None, round(amount, 2), ref or None, me()["user_id"]),
                          "expense", cat)
+        st.subheader("Recent expenses")
+        recent = db.query("SELECT expense_id AS id, expense_date, description, amount FROM expense "
+                          "ORDER BY expense_date DESC, expense_id DESC LIMIT 20")
+        show(recent, "No expenses yet.")
+        if recent:
+            with st.expander("Delete an expense (for mistakes)"):
+                eid = st.selectbox("Expense id", [r["id"] for r in recent], key="del_exp")
+                sure = st.checkbox("Yes, delete it", key="del_exp_ok")
+                if st.button("Delete expense"):
+                    if sure:
+                        delete_row("DELETE FROM expense WHERE expense_id = %s", (eid,), "expense", eid,
+                                   "expense deleted")
+                    else:
+                        st.error("Tick the box to confirm.")
 
 
 def report(title, rows, filename):

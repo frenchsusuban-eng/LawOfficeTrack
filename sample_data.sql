@@ -3,11 +3,11 @@
 --   mysql -u root -p lawofficetrack < sample_data.sql
 USE lawofficetrack;
 
-INSERT INTO client (last_name, first_name, middle_name, age, address, contact_no, marital_status, created_by) VALUES
- ('Dela Cruz','Juan','Santos',45,'Purok 1, Libona, Bukidnon','0900-000-0001','Married',1),
- ('Reyes','Maria','Lopez',38,'Purok 3, Libona, Bukidnon','0900-000-0002','Single',1),
- ('Garcia','Pedro',NULL,61,'Purok 5, Libona, Bukidnon','0900-000-0003','Widowed',1),
- ('Santos','Ana','Cruz',29,'Crossing, Libona, Bukidnon','0900-000-0004','Married',1);
+INSERT INTO client (last_name, first_name, middle_name, birthday, address, contact_no, marital_status, created_by) VALUES
+ ('Dela Cruz','Juan','Santos','1981-03-12','Purok 1, Libona, Bukidnon','0900-000-0001','Married',1),
+ ('Reyes','Maria','Lopez','1988-07-25','Purok 3, Libona, Bukidnon','0900-000-0002','Single',1),
+ ('Garcia','Pedro',NULL,'1965-01-09','Purok 5, Libona, Bukidnon','0900-000-0003','Widowed',1),
+ ('Santos','Ana','Cruz','1997-11-30','Crossing, Libona, Bukidnon','0900-000-0004','Married',1);
 
 INSERT INTO legal_case (case_number, title, case_type, background, legal_basis, status, date_opened, court_name, is_confidential, created_by) VALUES
  ('2026-001','Land boundary dispute','Civil','Demo background only.','Demo legal basis only.','Ongoing', DATE_SUB(CURDATE(), INTERVAL 30 DAY),'MCTC Libona',0,1),

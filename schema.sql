@@ -24,7 +24,7 @@ CREATE TABLE client (
   last_name VARCHAR(50) NOT NULL,
   first_name VARCHAR(50) NOT NULL,
   middle_name VARCHAR(50),
-  age TINYINT UNSIGNED,
+  birthday DATE,
   address VARCHAR(200),
   contact_no VARCHAR(20),
   marital_status ENUM('Single','Married','Widowed','Separated'),
@@ -121,7 +121,8 @@ CREATE TABLE service_availment (
   FOREIGN KEY (client_id) REFERENCES client(client_id),
   FOREIGN KEY (case_id) REFERENCES legal_case(case_id),
   FOREIGN KEY (service_id) REFERENCES service(service_id),
-  FOREIGN KEY (created_by) REFERENCES user_account(user_id)
+  FOREIGN KEY (created_by) REFERENCES user_account(user_id),
+  CHECK (due_date IS NULL OR due_date >= availment_date)
 );
 
 CREATE TABLE payment_method (
