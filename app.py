@@ -72,8 +72,9 @@ def delete_row(sql, params, table, record_id, details):
 
 
 def client_options():
-    rows = db.query("SELECT client_id, last_name, first_name FROM client ORDER BY last_name, first_name")
-    return {f"{r['last_name']}, {r['first_name']} (#{r['client_id']})": r["client_id"] for r in rows}
+    rows = db.query("SELECT c.client_id, c.client_type, " + NAME + " AS name FROM client c ORDER BY name")
+    return {f"{r['name']}{' [Org]' if r['client_type'] == 'Organization' else ''} (#{r['client_id']})": r["client_id"]
+            for r in rows}
 
 
 def pick_client(label, key):
@@ -87,6 +88,251 @@ def pick_client(label, key):
 def case_options():
     rows = db.query("SELECT case_id, case_number, title FROM legal_case ORDER BY case_number")
     return {f"{r['case_number']} - {r['title']}": r["case_id"] for r in rows}
+
+
+# ---------------------------------------------------------------- clients: types, optional info, edit, receipt
+TYPES = {"Individual / Government Name": "Individual", "Company / Organization Name": "Organization"}
+TYPE_LABEL = {"Individual": "Individual", "Organization": "Company / Organization"}
+MARITAL = ["", "Single", "Married", "Widowed", "Separated"]  # "" means not provided
+# SQL for a client's display name (alias c): the organization name, or "Last, First"
+NAME = "IF(c.client_type = 'Organization', c.organization_name, CONCAT(c.last_name, ', ', c.first_name))"
+# Search by any part of a person's name or an organization's name (3 placeholders)
+SEARCH = "(c.last_name LIKE %s OR c.first_name LIKE %s OR c.organization_name LIKE %s)"
+
+
+def opt(text):
+    """Optional text: blank becomes None (NULL in the database)."""
+    return text.strip() or None
+
+
+def full_name(c):
+    """Name as written on a receipt or heading: 'First Middle Last' or the organization name."""
+    if c["client_type"] == "Organization":
+        return c["organization_name"]
+    return " ".join(x for x in (c["first_name"], c["middle_name"], c["last_name"]) if x)
+
+
+def client_details(c):
+    """The client type plus whichever optional details were provided."""
+    parts = [TYPE_LABEL[c["client_type"]]]
+    if c.get("birthday"):
+        parts.append(f"Born {c['birthday']} (age {c['age']})")
+    for x in (c.get("marital_status"), c.get("address"), c.get("contact_no")):
+        if x:
+            parts.append(str(x))
+    if len(parts) == 1:
+        parts.append("No other details on file")
+    return parts
+
+
+def new_client_form(key, ctype):
+    """Register a client. Only the name is required. Returns the new client_id, or None."""
+    with st.form(f"{key}_new_{ctype}", clear_on_submit=True):
+        if ctype == "Individual":
+            c1, c2, c3 = st.columns(3)
+            last = c1.text_input("Last name *")
+            first = c2.text_input("First name *")
+            middle = c3.text_input("Middle name (optional)")
+            birthday = st.date_input("Birthday (optional)", value=None, min_value=date(1900, 1, 1),
+                                     max_value=date.today())
+            marital = st.selectbox("Marital status (optional)", MARITAL, format_func=lambda x: x or "Not provided")
+        else:
+            org = st.text_input("Company / organization name *")
+        address = st.text_input("Address (optional)")
+        contact = st.text_input("Contact number (optional)")
+        same_ok = st.checkbox("Create even if a client with this name already exists")
+        st.caption("Only the name is required. Address, contact number and birthday can be left blank and "
+                   "added later with Edit Client.")
+        if not st.form_submit_button("Save client"):
+            return None
+    if ctype == "Individual":
+        if not last.strip() or not first.strip():
+            st.error("Last name and first name are required.")
+            return None
+        dup = db.query("SELECT client_id FROM client WHERE client_type = 'Individual' AND LOWER(last_name) = "
+                       "LOWER(%s) AND LOWER(first_name) = LOWER(%s)", (last.strip(), first.strip()))
+        sql = ("INSERT INTO client (client_type, last_name, first_name, middle_name, birthday, marital_status, "
+               "address, contact_no, created_by) VALUES ('Individual', %s, %s, %s, %s, %s, %s, %s, %s)")
+        params = (last.strip(), first.strip(), opt(middle), birthday, marital or None, opt(address), opt(contact),
+                  me()["user_id"])
+    else:
+        if not org.strip():
+            st.error("The company / organization name is required.")
+            return None
+        dup = db.query("SELECT client_id FROM client WHERE client_type = 'Organization' AND "
+                       "LOWER(organization_name) = LOWER(%s)", (org.strip(),))
+        sql = ("INSERT INTO client (client_type, organization_name, address, contact_no, created_by) "
+               "VALUES ('Organization', %s, %s, %s, %s)")
+        params = (org.strip(), opt(address), opt(contact), me()["user_id"])
+    if dup and not same_ok:
+        st.error("A client with this name already exists. Select that profile, or tick the box to create another.")
+        return None
+    return save(sql, params, "client", "new client")
+
+
+def edit_client_form(cid, key, picker_key=None):
+    """Update an existing client in place (same client_id, so cases, services and receipts stay linked)."""
+    c = db.query("SELECT *, TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age FROM client WHERE client_id = %s",
+                 (cid,))[0]
+    labels = list(TYPES)
+    current = next(k for k, v in TYPES.items() if v == c["client_type"])
+    type_label = st.radio("Client type", labels, index=labels.index(current), key=f"{key}_etype_{cid}",
+                          horizontal=True)
+    ctype = TYPES[type_label]
+    changed = ctype != c["client_type"]
+    if changed:
+        st.warning("Changing the client type replaces the name fields. The client's cases, services, payments "
+                   "and receipts stay linked to this same client.")
+    with st.form(f"{key}_edit_{cid}_{ctype}"):
+        if ctype == "Individual":
+            c1, c2, c3 = st.columns(3)
+            last = c1.text_input("Last name *", c["last_name"] or "")
+            first = c2.text_input("First name *", c["first_name"] or "")
+            middle = c3.text_input("Middle name (optional)", c["middle_name"] or "")
+            birthday = st.date_input("Birthday (optional)", value=c["birthday"], min_value=date(1900, 1, 1),
+                                     max_value=date.today())
+            marital = st.selectbox("Marital status (optional)", MARITAL, index=MARITAL.index(c["marital_status"] or ""),
+                                   format_func=lambda x: x or "Not provided")
+        else:
+            org = st.text_input("Company / organization name *", c["organization_name"] or "")
+        address = st.text_input("Address (optional)", c["address"] or "")
+        contact = st.text_input("Contact number (optional)", c["contact_no"] or "")
+        confirm = st.checkbox("Yes, change the client type") if changed else True
+        saved = st.form_submit_button("Save changes")
+    if not saved:
+        return
+    if ctype == "Individual" and (not last.strip() or not first.strip()):
+        st.error("Last name and first name are required.")
+        return
+    if ctype == "Organization" and not org.strip():
+        st.error("The company / organization name is required.")
+        return
+    if not confirm:
+        st.error("Tick the box to confirm the change of client type.")
+        return
+    if ctype == "Individual":
+        new = {"name": f"{last.strip()}, {first.strip()}", "birthday": birthday, "address": opt(address),
+               "contact": opt(contact)}
+        old = {"name": f"{c['last_name']}, {c['first_name']}" if c["client_type"] == "Individual" else None,
+               "birthday": c["birthday"], "address": c["address"], "contact": c["contact_no"]}
+        sql = ("UPDATE client SET client_type = 'Individual', last_name = %s, first_name = %s, middle_name = %s, "
+               "organization_name = NULL, birthday = %s, marital_status = %s, address = %s, contact_no = %s "
+               "WHERE client_id = %s")
+        params = (last.strip(), first.strip(), opt(middle), birthday, marital or None, opt(address), opt(contact), cid)
+        shown = f"{last.strip()}, {first.strip()}"
+    else:
+        new = {"name": org.strip(), "birthday": None, "address": opt(address), "contact": opt(contact)}
+        old = {"name": c["organization_name"], "birthday": c["birthday"], "address": c["address"],
+               "contact": c["contact_no"]}
+        sql = ("UPDATE client SET client_type = 'Organization', organization_name = %s, last_name = NULL, "
+               "first_name = NULL, middle_name = NULL, birthday = NULL, marital_status = NULL, address = %s, "
+               "contact_no = %s WHERE client_id = %s")
+        params = (org.strip(), opt(address), opt(contact), cid)
+        shown = org.strip()
+    fields = [k for k in new if new[k] != old[k]] + (["type"] if changed else [])
+    try:
+        db.execute(sql, params)
+        db.audit(me()["user_id"], "UPDATE", "client", cid, "updated: " + (", ".join(fields) or "no changes"))
+    except mysql.connector.Error as e:
+        st.error(f"Could not update: {e.msg}")
+        return
+    st.session_state[f"{key}_editing_{cid}"] = False
+    if picker_key:  # keep this client selected in the picker after a rename
+        st.session_state[picker_key + "_pending"] = {
+            "type_label": type_label, "label": f"{shown} (#{cid})",
+            "search": org.strip() if ctype == "Organization" else last.strip()}
+    st.session_state["flash"] = "Client information updated."
+    st.rerun()
+
+
+def edit_client_button(cid, key, picker_key=None):
+    """A visible Edit Client button that opens the edit form."""
+    flag = f"{key}_editing_{cid}"
+    if st.button("✏️ Edit Client", key=f"{key}_editbtn_{cid}"):
+        st.session_state[flag] = not st.session_state.get(flag, False)
+    if st.session_state.get(flag):
+        edit_client_form(cid, key, picker_key)
+
+
+def client_picker(key, allow_new=True):
+    """Choose the client type, search, and pick an existing client or create one on the spot."""
+    pend = st.session_state.pop(key + "_pending", None)  # set by "new client" / "edit client" before a rerun
+    if pend:
+        st.session_state[key + "_type"] = pend["type_label"]
+        st.session_state[key + "_search"] = pend["search"]
+        st.session_state[key + "_pick"] = pend["label"]
+    type_label = st.radio("Client type", list(TYPES), key=key + "_type", horizontal=True)
+    ctype = TYPES[type_label]
+    term = st.text_input("Search by " + ("person's name" if ctype == "Individual" else "organization name"),
+                         key=key + "_search")
+    like = f"%{term.strip()}%"
+    rows = db.query("SELECT c.client_id, " + NAME + " AS name FROM client c WHERE c.client_type = %s AND "
+                    + SEARCH + " ORDER BY name LIMIT 50", (ctype, like, like, like))
+    options = {f"{r['name']} (#{r['client_id']})": r["client_id"] for r in rows}
+    NEW = "➕ New client"
+    choices = list(options) + ([NEW] if allow_new else [])
+    if not choices:
+        st.info("No client found.")
+        return None
+    pick = st.selectbox("Select the client", choices, key=key + "_pick")
+    if pick == NEW:
+        new_id = new_client_form(key, ctype)
+        if new_id:
+            row = db.query("SELECT c.last_name, c.organization_name, " + NAME + " AS name FROM client c "
+                           "WHERE c.client_id = %s", (new_id,))[0]
+            st.session_state[key + "_pending"] = {
+                "type_label": type_label, "label": f"{row['name']} (#{new_id})",
+                "search": row["organization_name"] or row["last_name"]}
+            st.session_state["flash"] = "Client profile created. You can continue."
+            st.rerun()
+        return None
+    cid = options[pick]
+    c = db.query("SELECT *, TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age FROM client WHERE client_id = %s",
+                 (cid,))[0]
+    st.caption(" | ".join(client_details(c)))
+    edit_client_button(cid, key, picker_key=key)
+    return cid
+
+
+def render_receipt(pid):
+    """Show one receipt. The client's type and name are read from the client profile."""
+    rows = db.query(
+        "SELECT p.receipt_no, p.payment_date, p.amount, p.reference_no, m.method_name, u.full_name AS issued_by, "
+        "c.client_type, c.first_name, c.middle_name, c.last_name, c.organization_name, c.address, c.contact_no, "
+        "s.service_name, sa.description, v.fee_amount, v.total_paid, v.balance "
+        "FROM payment p JOIN payment_method m ON m.method_id = p.method_id "
+        "JOIN user_account u ON u.user_id = p.received_by "
+        "JOIN service_availment sa ON sa.availment_id = p.availment_id "
+        "JOIN client c ON c.client_id = sa.client_id JOIN service s ON s.service_id = sa.service_id "
+        "JOIN v_fee_balance v ON v.availment_id = sa.availment_id WHERE p.payment_id = %s", (pid,))
+    if not rows:
+        return
+    r = rows[0]
+    with st.container(border=True):
+        st.markdown("### Atty. Susuban Law Office")
+        st.caption("Crossing, Libona, Bukidnon")
+        a, b = st.columns(2)
+        a.write(f"**Receipt No.:** {r['receipt_no']}")
+        b.write(f"**Date:** {r['payment_date']}")
+        st.write(f"**Received from:** {full_name(r)}")
+        st.write(f"**Client type:** {TYPE_LABEL[r['client_type']]}")
+        extra = [x for x in (r["address"], r["contact_no"]) if x]
+        if extra:
+            st.write(" | ".join(extra))
+        st.write(f"**For:** {r['service_name']}" + (f" - {r['description']}" if r["description"] else ""))
+        st.write(f"**Amount received:** {peso(r['amount'])} ({r['method_name']}"
+                 + (f", ref. {r['reference_no']}" if r["reference_no"] else "") + ")")
+        st.write(f"**Fee:** {peso(r['fee_amount'])} | **Total paid:** {peso(r['total_paid'])} | "
+                 f"**Balance:** {peso(r['balance'])}")
+        st.caption(f"Received by {r['issued_by']}")
+    st.caption("To print this receipt, use your browser's Print (Ctrl+P).")
+
+
+def show_last_receipt():
+    pid = st.session_state.get("last_receipt")
+    if pid:
+        st.subheader("Last receipt issued")
+        render_receipt(pid)
 
 
 # ---------------------------------------------------------------- login
@@ -133,7 +379,7 @@ def page_home():
             st.subheader("Today's appointments")
             show(db.query(
                 "SELECT TIME_FORMAT(a.appointment_datetime, '%H:%i') AS time, "
-                "CONCAT(c.last_name, ', ', c.first_name) AS client, a.purpose, a.status "
+                "" + NAME + " AS client, a.purpose, a.status "
                 "FROM appointment a JOIN client c ON c.client_id = a.client_id "
                 "WHERE DATE(a.appointment_datetime) = CURDATE() ORDER BY a.appointment_datetime"),
                 "No appointments today.")
@@ -163,7 +409,7 @@ def page_home():
         c3.metric("Overdue fees", int(m["overdue"]))
         st.write("**Clients who owe money past the due date**")
         show(db.query(
-            "SELECT CONCAT(c.last_name, ', ', c.first_name) AS client, s.service_name AS service, "
+            "SELECT " + NAME + " AS client, s.service_name AS service, "
             "v.balance, v.due_date FROM v_fee_balance v "
             "JOIN service_availment sa ON sa.availment_id = v.availment_id "
             "JOIN client c ON c.client_id = v.client_id JOIN service s ON s.service_id = sa.service_id "
@@ -173,30 +419,23 @@ def page_home():
 def page_clients():
     st.title("Clients")
     with st.expander("Register a new client"):
-        with st.form("new_client", clear_on_submit=True):
-            c1, c2, c3 = st.columns(3)
-            last = c1.text_input("Last name")
-            first = c2.text_input("First name")
-            middle = c3.text_input("Middle name")
-            birthday = c1.date_input("Birthday", value=date(1990, 1, 1), min_value=date(1900, 1, 1),
-                                     max_value=date.today())
-            contact = c2.text_input("Contact number")
-            marital = c3.selectbox("Marital status", ["Single", "Married", "Widowed", "Separated"])
-            address = st.text_input("Address")
-            if st.form_submit_button("Save client"):
-                if not last.strip() or not first.strip():
-                    st.error("Last name and first name are required.")
-                else:
-                    save("INSERT INTO client (last_name, first_name, middle_name, birthday, address, contact_no, "
-                         "marital_status, created_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                         (last.strip(), first.strip(), middle.strip() or None, birthday, address.strip() or None,
-                          contact.strip() or None, marital, me()["user_id"]), "client", "new client")
-    term = st.text_input("Search by name")
-    like = f"%{term}%"
-    show(db.query("SELECT client_id AS id, last_name, first_name, birthday, "
-                  "TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age, address, contact_no FROM client "
-                  "WHERE last_name LIKE %s OR first_name LIKE %s ORDER BY last_name, first_name", (like, like)),
-         "No clients found.")
+        type_label = st.radio("Client type", list(TYPES), key="reg_type", horizontal=True)
+        if new_client_form("reg", TYPES[type_label]):
+            st.session_state["flash"] = "Client registered."
+            st.rerun()
+    term = st.text_input("Search by person's name or organization name")
+    like = f"%{term.strip()}%"
+    rows = db.query("SELECT c.client_id AS id, " + NAME + " AS name, c.client_type AS type, c.birthday, "
+                    "TIMESTAMPDIFF(YEAR, c.birthday, CURDATE()) AS age, c.address, c.contact_no "
+                    "FROM client c WHERE " + SEARCH + " ORDER BY name", (like, like, like))
+    for r in rows:
+        r["type"] = TYPE_LABEL[r["type"]]
+    show(rows, "No clients found.")
+    if rows:
+        st.subheader("Edit a client")
+        options = {f"{r['name']} (#{r['id']})": r["id"] for r in rows}
+        pick = st.selectbox("Choose a client to edit", list(options), key="clients_edit_pick")
+        edit_client_button(options[pick], "clients")
     if is_owner():
         with st.expander("Delete a client (only if the client has no other records)"):
             cid = pick_client("Client to delete", "del_client")
@@ -227,10 +466,9 @@ def page_profile():
         return
     c = db.query("SELECT *, TIMESTAMPDIFF(YEAR, birthday, CURDATE()) AS age FROM client "
                  "WHERE client_id = %s", (cid,))[0]
-    st.subheader(f"{c['first_name']} {c['last_name']}")
-    st.write(" | ".join(str(x) for x in [f"Age {c['age']}" if c["age"] is not None else "",
-                                         f"Born {c['birthday']}" if c["birthday"] else "", c["marital_status"],
-                                         c["address"], c["contact_no"]] if x))
+    st.subheader(full_name(c))
+    st.write(" | ".join(client_details(c)))
+    edit_client_button(cid, "prof")
     conf = "" if is_owner() else " AND l.is_confidential = 0"
     names = ["Cases", "Consultations"] + (["Services and payments"] if is_owner() else [])
     tabs = st.tabs(names)
@@ -323,7 +561,7 @@ def page_cases():
                            "legal_case", cases[case], "status changed")
     show(db.query(
         "SELECT l.case_number, l.title, l.status, l.date_opened, IF(l.is_confidential, 'Yes', 'No') AS confidential, "
-        "(SELECT GROUP_CONCAT(CONCAT(c.last_name, ', ', c.first_name) SEPARATOR '; ') FROM case_client cc "
+        "(SELECT GROUP_CONCAT(" + NAME + " SEPARATOR '; ') FROM case_client cc "
         "JOIN client c ON c.client_id = cc.client_id WHERE cc.case_id = l.case_id) AS clients "
         "FROM legal_case l ORDER BY l.date_opened DESC"), "No cases yet.")
 
@@ -348,7 +586,7 @@ def page_appointments():
                          "VALUES (%s, %s, %s, %s)", (cid, datetime.combine(day, at), purpose or None,
                                                      me()["user_id"]), "appointment", "new appointment")
     rows = db.query("SELECT a.appointment_id AS id, a.appointment_datetime AS when_, "
-                    "CONCAT(c.last_name, ', ', c.first_name) AS client, a.purpose, a.status "
+                    "" + NAME + " AS client, a.purpose, a.status "
                     "FROM appointment a JOIN client c ON c.client_id = a.client_id "
                     "WHERE a.appointment_datetime >= CURDATE() ORDER BY a.appointment_datetime")
     show(rows, "No upcoming appointments.")
@@ -373,10 +611,10 @@ def page_appointments():
 
 def page_money():
     st.title("Services and Payments")
-    t1, t2, t3 = st.tabs(["Record a service", "Record a payment", "Record an expense"])
+    t1, t2, t3, t4 = st.tabs(["Record a service", "Record a payment", "Record an expense", "Receipts"])
 
     with t1:
-        cid = pick_client("Client", "svc_client")
+        cid = client_picker("svc")
         if cid:
             services = {r["service_name"]: r["service_id"] for r in
                         db.query("SELECT service_id, service_name FROM service WHERE is_active = TRUE")}
@@ -419,13 +657,17 @@ def page_money():
                              None if paid_now else (due if has_due else None), me()["user_id"]),
                             "service_availment", service)
                         if new_id and paid_now:
-                            save("INSERT INTO payment (availment_id, method_id, payment_date, amount, receipt_no, "
-                                 "reference_no, received_by) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                                 (new_id, methods[method], when, round(fee, 2), receipt.strip(),
-                                  ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
+                            pid = save("INSERT INTO payment (availment_id, method_id, payment_date, amount, "
+                                       "receipt_no, reference_no, received_by) "
+                                       "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                       (new_id, methods[method], when, round(fee, 2), receipt.strip(),
+                                        ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
+                            if pid:
+                                st.session_state["last_receipt"] = pid
+        show_last_receipt()
 
     with t2:
-        cid = pick_client("Client", "pay_client")
+        cid = client_picker("pay", allow_new=False)
         if cid:
             fees = {}
             for r in db.query("SELECT v.availment_id, sa.availment_date, s.service_name, v.fee_amount, v.balance "
@@ -451,10 +693,14 @@ def page_money():
                         if amount <= 0 or not receipt.strip():
                             st.error("Enter an amount above 0 and a receipt number.")
                         else:
-                            save("INSERT INTO payment (availment_id, method_id, payment_date, amount, receipt_no, "
-                                 "reference_no, received_by) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                                 (fees[fee], methods[method], paid_on, round(amount, 2), receipt.strip(),
-                                  ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
+                            pid = save("INSERT INTO payment (availment_id, method_id, payment_date, amount, "
+                                       "receipt_no, reference_no, received_by) "
+                                       "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                                       (fees[fee], methods[method], paid_on, round(amount, 2), receipt.strip(),
+                                        ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
+                            if pid:
+                                st.session_state["last_receipt"] = pid
+        show_last_receipt()
 
     with t3:
         cats = {r["category_name"]: r["category_id"] for r in
@@ -488,6 +734,21 @@ def page_money():
                                    "expense deleted")
                     else:
                         st.error("Tick the box to confirm.")
+
+    with t4:
+        term = st.text_input("Search by receipt number or client name", key="rcpt_search")
+        like = f"%{term.strip()}%"
+        found = db.query("SELECT p.payment_id, p.receipt_no, p.payment_date, p.amount, " + NAME + " AS client "
+                         "FROM payment p JOIN service_availment sa ON sa.availment_id = p.availment_id "
+                         "JOIN client c ON c.client_id = sa.client_id "
+                         "WHERE p.receipt_no LIKE %s OR " + SEARCH + " "
+                         "ORDER BY p.payment_date DESC, p.payment_id DESC LIMIT 50", (like, like, like, like))
+        if not found:
+            st.info("No receipts found.")
+        else:
+            options = {f"{r['receipt_no']} - {r['client']} - {peso(r['amount'])} ({r['payment_date']})": r["payment_id"]
+                       for r in found}
+            render_receipt(options[st.selectbox("Choose a receipt", list(options), key="rcpt_pick")])
 
 
 def report(title, rows, filename):
@@ -526,7 +787,7 @@ def page_reports():
     report("Monthly summary", summary_by("%Y-%m"), "monthly_summary.csv")
     report("Yearly summary", summary_by("%Y"), "yearly_summary.csv")
     report("Outstanding balances", db.query(
-        "SELECT CONCAT(c.last_name, ', ', c.first_name) AS client, s.service_name AS service, v.fee_amount, "
+        "SELECT " + NAME + " AS client, s.service_name AS service, v.fee_amount, "
         "v.total_paid, v.balance, v.due_date, IF(v.is_overdue, 'OVERDUE', '') AS flag FROM v_fee_balance v "
         "JOIN service_availment sa ON sa.availment_id = v.availment_id "
         "JOIN client c ON c.client_id = v.client_id JOIN service s ON s.service_id = sa.service_id "
@@ -536,7 +797,7 @@ def page_reports():
     year = c1.number_input("Year", 2020, 2100, date.today().year)
     month = c2.number_input("Month", 1, 12, date.today().month)
     rows = db.query(
-        "SELECT sa.availment_date AS date, CONCAT(c.last_name, ', ', c.first_name) AS client, "
+        "SELECT sa.availment_date AS date, " + NAME + " AS client, "
         "sa.description AS type_of_act, sa.fee_amount AS fee FROM service_availment sa "
         "JOIN client c ON c.client_id = sa.client_id JOIN service s ON s.service_id = sa.service_id "
         "WHERE s.service_name = 'Notarial service' AND YEAR(sa.availment_date) = %s "
@@ -588,6 +849,8 @@ def main():
     if st.sidebar.button("Log out"):
         del st.session_state["user"]
         st.rerun()
+    if "flash" in st.session_state:
+        st.success(st.session_state.pop("flash"))
     PAGES[choice]()
 
 

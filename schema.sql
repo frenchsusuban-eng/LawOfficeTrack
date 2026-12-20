@@ -21,16 +21,26 @@ CREATE TABLE user_account (
 
 CREATE TABLE client (
   client_id INT AUTO_INCREMENT PRIMARY KEY,
-  last_name VARCHAR(50) NOT NULL,
-  first_name VARCHAR(50) NOT NULL,
-  middle_name VARCHAR(50),
-  birthday DATE,
-  address VARCHAR(200),
-  contact_no VARCHAR(20),
-  marital_status ENUM('Single','Married','Widowed','Separated'),
+  client_type ENUM('Individual','Organization') NOT NULL DEFAULT 'Individual',
+  last_name VARCHAR(50) NULL,
+  first_name VARCHAR(50) NULL,
+  middle_name VARCHAR(50) NULL,
+  organization_name VARCHAR(150) NULL,
+  birthday DATE NULL,
+  address VARCHAR(200) NULL,
+  contact_no VARCHAR(20) NULL,
+  marital_status ENUM('Single','Married','Widowed','Separated') NULL,
   date_registered DATE NOT NULL DEFAULT (CURRENT_DATE),
   created_by INT NOT NULL,
-  FOREIGN KEY (created_by) REFERENCES user_account(user_id)
+  FOREIGN KEY (created_by) REFERENCES user_account(user_id),
+  -- Only the name is required. An organization has no personal name or birthday.
+  CONSTRAINT chk_client_type CHECK (
+    (client_type = 'Individual' AND last_name IS NOT NULL AND first_name IS NOT NULL
+       AND organization_name IS NULL)
+    OR
+    (client_type = 'Organization' AND organization_name IS NOT NULL AND last_name IS NULL
+       AND first_name IS NULL AND middle_name IS NULL AND birthday IS NULL AND marital_status IS NULL)
+  )
 );
 
 CREATE TABLE legal_case (
@@ -192,6 +202,7 @@ CREATE TABLE audit_log (
 
 -- Indexes for the searches the owner asked for
 CREATE INDEX idx_client_name ON client (last_name, first_name);
+CREATE INDEX idx_client_org ON client (organization_name);
 CREATE INDEX idx_case_status ON legal_case (status);
 CREATE INDEX idx_event_date ON case_event (event_date);
 CREATE INDEX idx_appt_datetime ON appointment (appointment_datetime);
