@@ -5,6 +5,16 @@ It replaces notebooks, a personal calendar and loose receipts with one database 
 
 Made for the *Fundamentals of Database Systems* class, Department of Computer Science, USTP.
 
+## Documentation Link
+
+ https://docs.google.com/document/d/18xSl5By8lU3Xp9f2wykhn6p1FVCWlHbqdZzpo6l3w10/edit?usp=sharing
+ 
+ ---
+ 
+## Live Application
+
+(https://lawofficetrack.streamlit.app/) 
+ 
 ## Features
 
 | Area | What it does |
