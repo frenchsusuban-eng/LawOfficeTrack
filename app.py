@@ -1,5 +1,6 @@
 """LawOfficeTrack: Atty. Susuban Law Office. Run with: streamlit run app.py"""
 from datetime import date, datetime, time
+from decimal import Decimal
 
 import mysql.connector
 import pandas as pd
@@ -299,7 +300,7 @@ def render_receipt(pid):
     rows = db.query(
         "SELECT p.receipt_no, p.payment_date, p.amount, p.reference_no, m.method_name, u.full_name AS issued_by, "
         "c.client_type, c.first_name, c.middle_name, c.last_name, c.organization_name, c.address, c.contact_no, "
-        "s.service_name, sa.description, v.fee_amount, v.total_paid, v.balance "
+        "s.service_name, sa.description, sa.quantity, sa.unit_price, v.fee_amount, v.total_paid, v.balance "
         "FROM payment p JOIN payment_method m ON m.method_id = p.method_id "
         "JOIN user_account u ON u.user_id = p.received_by "
         "JOIN service_availment sa ON sa.availment_id = p.availment_id "
@@ -319,13 +320,233 @@ def render_receipt(pid):
         extra = [x for x in (r["address"], r["contact_no"]) if x]
         if extra:
             st.write(" | ".join(extra))
-        st.write(f"**For:** {r['service_name']}" + (f" - {r['description']}" if r["description"] else ""))
+        what = (r["service_name"] + (f" - {r['description']}" if r["description"] else "")).replace("|", "/")
+        unit = peso(r["unit_price"]) if r["unit_price"] is not None else "-"
+        st.markdown("| Description | Qty | Unit price | Amount |\n|---|---:|---:|---:|\n"
+                    f"| {what} | {int(r['quantity'])} | {unit} | {peso(r['fee_amount'])} |")
+        st.write(f"**Total:** {peso(r['fee_amount'])}")
         st.write(f"**Amount received:** {peso(r['amount'])} ({r['method_name']}"
                  + (f", ref. {r['reference_no']}" if r["reference_no"] else "") + ")")
-        st.write(f"**Fee:** {peso(r['fee_amount'])} | **Total paid:** {peso(r['total_paid'])} | "
-                 f"**Balance:** {peso(r['balance'])}")
+        st.write(f"**Total paid so far:** {peso(r['total_paid'])} | **Balance:** {peso(r['balance'])}")
         st.caption(f"Received by {r['issued_by']}")
     st.caption("To print this receipt, use your browser's Print (Ctrl+P).")
+
+
+def money(x):
+    """A number entered in the form as a 2-decimal Decimal (None stays None)."""
+    return None if x is None else Decimal(str(x)).quantize(Decimal("0.01"))
+
+
+def line_total(qty, unit_price, fee):
+    """Receipt line total: Qty x Unit price when a unit price is entered; otherwise the fee as entered."""
+    if unit_price is not None:
+        return (Decimal(int(qty)) * money(unit_price)).quantize(Decimal("0.01"))
+    return money(fee)
+
+
+NEW_SERVICE = "➕ Add a new service"
+
+
+def service_select(key, services, current=None):
+    """Pick an existing service or choose to add a new one. Nothing is saved until the receipt is saved."""
+    names = list(services) + [NEW_SERVICE]
+    choice = st.selectbox("Service", names, index=names.index(current) if current in names else 0,
+                          key=f"{key}_service")
+    new_name = None
+    if choice == NEW_SERVICE:
+        new_name = st.text_input("New service name (for example Memorandum of Agreement (MOA))",
+                                 key=f"{key}_newservice")
+        st.caption("A new service is saved to the Services list and can be used in future receipts.")
+    return choice, new_name
+
+
+def resolve_service(choice, new_name, services):
+    """Return (service_id, service_name). Creates a custom service if needed and never duplicates a name."""
+    if choice != NEW_SERVICE:
+        return services[choice], choice
+    name = " ".join((new_name or "").split())
+    if not name:
+        st.error("Enter the name of the new service.")
+        return None, None
+    if len(name) > 60:
+        st.error("The service name can have at most 60 characters.")
+        return None, None
+    found = db.query("SELECT service_id, service_name, is_active FROM service WHERE LOWER(service_name) = LOWER(%s)",
+                     (name,))
+    if found:  # already in the Services list: use it instead of creating a duplicate
+        if not found[0]["is_active"]:
+            db.execute("UPDATE service SET is_active = TRUE WHERE service_id = %s", (found[0]["service_id"],))
+        st.info(f"\"{found[0]['service_name']}\" is already in the Services list, so the existing service was used.")
+        return found[0]["service_id"], found[0]["service_name"]
+    sid = save("INSERT INTO service (service_name) VALUES (%s)", (name,), "service", name)
+    return (sid, name) if sid else (None, None)
+
+
+def save_receipt_line(choice, new_name, services, availment_id, qty, unit, total, desc, details):
+    """Update a receipt's service line and, if needed, create the custom service, in ONE transaction.
+    If anything fails, everything is rolled back, so no unused custom service is left behind.
+    Returns a notice when an existing service was reused instead of creating a duplicate."""
+    name = None
+    if choice == NEW_SERVICE:
+        name = " ".join((new_name or "").split())
+        if not name:
+            raise ValueError("Enter the name of the new service.")
+        if len(name) > 60:
+            raise ValueError("The service name can have at most 60 characters.")
+    uid = me()["user_id"]
+    notice = None
+    conn = db.get_conn()  # one connection for the whole change; nothing is saved until commit()
+    try:
+        cur = conn.cursor(dictionary=True)
+        if name is None:
+            service_id = services[choice]
+        else:
+            cur.execute("SELECT service_id, service_name, is_active FROM service "
+                        "WHERE LOWER(service_name) = LOWER(%s)", (name,))
+            found = cur.fetchall()
+            if found:  # already in the Services list: reuse it, never duplicate
+                service_id = found[0]["service_id"]
+                if not found[0]["is_active"]:
+                    cur.execute("UPDATE service SET is_active = TRUE WHERE service_id = %s", (service_id,))
+                notice = f"\"{found[0]['service_name']}\" is already in the Services list, so it was used."
+            else:
+                cur.execute("INSERT INTO service (service_name) VALUES (%s)", (name,))
+                service_id = cur.lastrowid
+                cur.execute("INSERT INTO audit_log (user_id, action_type, table_name, record_id, details) "
+                            "VALUES (%s, 'INSERT', 'service', %s, %s)", (uid, service_id, name))
+        cur.execute("UPDATE service_availment SET service_id = %s, quantity = %s, unit_price = %s, "
+                    "fee_amount = %s, description = %s WHERE availment_id = %s",
+                    (service_id, qty, unit, total, desc, availment_id))
+        cur.execute("INSERT INTO audit_log (user_id, action_type, table_name, record_id, details) "
+                    "VALUES (%s, 'UPDATE', 'service_availment', %s, %s)", (uid, availment_id, details))
+        conn.commit()
+    except Exception:
+        conn.rollback()  # undo the new service, the update and the audit rows together
+        raise
+    finally:
+        conn.close()
+    return notice
+
+
+def save_service_record(client_id, case_id, choice, new_name, services, when, desc, qty, unit, total, due, pay=None):
+    """Record a service in ONE transaction: the custom service (if any), the service line, the optional
+    immediate payment and their audit rows. Any failure rolls everything back, so nothing is left orphaned.
+    pay is None, or a dict with method_id, receipt_no and reference_no.
+    Returns (availment_id, payment_id or None, notice or None)."""
+    name = None
+    if choice == NEW_SERVICE:
+        name = " ".join((new_name or "").split())
+        if not name:
+            raise ValueError("Enter the name of the new service.")
+        if len(name) > 60:
+            raise ValueError("The service name can have at most 60 characters.")
+    uid = me()["user_id"]
+    audit_sql = ("INSERT INTO audit_log (user_id, action_type, table_name, record_id, details) "
+                 "VALUES (%s, %s, %s, %s, %s)")
+    notice = None
+    conn = db.get_conn()  # one connection and one cursor for everything; nothing is saved until commit()
+    try:
+        cur = conn.cursor(dictionary=True)
+        if name is None:
+            service_id, label = services[choice], choice
+        else:
+            cur.execute("SELECT service_id, service_name, is_active FROM service "
+                        "WHERE LOWER(service_name) = LOWER(%s)", (name,))
+            found = cur.fetchall()
+            if found:  # same name (any capitalization): reuse it, never create a duplicate
+                service_id, label = found[0]["service_id"], found[0]["service_name"]
+                if found[0]["is_active"]:
+                    notice = f"\"{label}\" is already in the Services list, so it was used."
+                else:
+                    cur.execute("UPDATE service SET is_active = TRUE WHERE service_id = %s", (service_id,))
+                    cur.execute(audit_sql, (uid, "UPDATE", "service", service_id, "service reactivated"))
+                    notice = f"\"{label}\" was in the Services list as inactive, so it was reactivated and used."
+            else:
+                cur.execute("INSERT INTO service (service_name) VALUES (%s)", (name,))
+                service_id, label = cur.lastrowid, name
+                cur.execute(audit_sql, (uid, "INSERT", "service", service_id, name))
+        cur.execute("INSERT INTO service_availment (client_id, case_id, service_id, availment_date, description, "
+                    "quantity, unit_price, fee_amount, due_date, created_by) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (client_id, case_id, service_id, when, desc, qty, unit, total, due, uid))
+        availment_id = cur.lastrowid
+        cur.execute(audit_sql, (uid, "INSERT", "service_availment", availment_id, label))
+        payment_id = None
+        if pay:
+            cur.execute("SELECT 1 FROM payment WHERE receipt_no = %s", (pay["receipt_no"],))
+            if cur.fetchall():
+                raise ValueError("That receipt number is already used.")
+            cur.execute("INSERT INTO payment (availment_id, method_id, payment_date, amount, receipt_no, "
+                        "reference_no, received_by) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                        (availment_id, pay["method_id"], when, total, pay["receipt_no"], pay["reference_no"], uid))
+            payment_id = cur.lastrowid
+            cur.execute(audit_sql, (uid, "INSERT", "payment", payment_id, pay["receipt_no"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()  # undo the service, the service line, the payment and the audit rows together
+        raise
+    finally:
+        conn.close()
+    return availment_id, payment_id, notice
+
+
+def edit_receipt_line(pid):
+    """Edit the service line behind a receipt: service, Qty, Unit price (this receipt only), amount, description."""
+    rows = db.query("SELECT sa.availment_id, sa.service_id, s.service_name, sa.description, sa.quantity, "
+                    "sa.unit_price, sa.fee_amount FROM payment p "
+                    "JOIN service_availment sa ON sa.availment_id = p.availment_id "
+                    "JOIN service s ON s.service_id = sa.service_id WHERE p.payment_id = %s", (pid,))
+    if not rows:
+        return
+    r = rows[0]
+    services = {x["service_name"]: x["service_id"] for x in
+                db.query("SELECT service_id, service_name FROM service WHERE is_active = TRUE ORDER BY service_name")}
+    services.setdefault(r["service_name"], r["service_id"])
+    with st.expander("Edit this receipt's service line (service, Qty, Unit price, amount)"):
+        paid = db.query("SELECT COALESCE(SUM(amount), 0) AS paid FROM payment WHERE availment_id = %s",
+                        (r["availment_id"],))[0]["paid"]
+        st.caption("This changes the fee of the service line. Payments already recorded and receipt numbers "
+                   "are not changed. The balance is recalculated.")
+        st.caption(f"Already paid on this service line: {peso(paid)}")
+        choice, new_name = service_select(f"edit{pid}", services, current=r["service_name"])
+        with st.form(f"edit_line_{pid}"):
+            qty = st.number_input("Qty", min_value=1, value=int(r["quantity"]), step=1)
+            unit = st.number_input("Unit price (optional, this receipt only)", min_value=0.0, step=10.0,
+                                   value=float(r["unit_price"]) if r["unit_price"] is not None else None,
+                                   format="%.2f")
+            fee_in = st.number_input("Fee / total (PHP), used only when Unit price is blank", min_value=0.0,
+                                     step=50.0, value=float(r["fee_amount"]), format="%.2f")
+            desc = st.text_input("Description", r["description"] or "")
+            gen = st.session_state.get(f"edit_gen_{pid}", 0)  # new key after each save, so the box starts unticked
+            allow_low = st.checkbox("Confirm: allow the total to be lower than the amount already paid "
+                                    "(needed only if the warning appears)", key=f"edit_ok_{pid}_{gen}")
+            if st.form_submit_button("Save changes"):
+                new_total = line_total(qty, unit, fee_in)
+                # Check the payments again at save time, in case another receipt was recorded meanwhile
+                paid_now = db.query("SELECT COALESCE(SUM(amount), 0) AS paid FROM payment WHERE availment_id = %s",
+                                    (r["availment_id"],))[0]["paid"]
+                below = new_total < paid_now
+                if below and not allow_low:
+                    st.warning(f"Warning: {peso(paid_now)} has already been paid on this service line, but the new "
+                               f"total is {peso(new_total)}. Saving would put the payments {peso(paid_now - new_total)} "
+                               "above the total. Payments and receipt numbers will not be changed, and the balance "
+                               "will show as PHP 0.00. If this is intended, tick the confirmation box and click "
+                               "Save changes again.")
+                else:
+                    try:
+                        notice = save_receipt_line(
+                            choice, new_name, services, r["availment_id"], int(qty), money(unit), new_total,
+                            opt(desc), "receipt line edited" + ("; total set below amount paid (confirmed)"
+                                                                if below else ""))
+                    except ValueError as e:
+                        st.error(str(e))
+                        return
+                    except mysql.connector.Error as e:
+                        st.error(f"Could not update. Nothing was changed: {e.msg}")
+                        return
+                    st.session_state[f"edit_gen_{pid}"] = gen + 1
+                    st.session_state["flash"] = "Receipt updated." + (f" {notice}" if notice else "")
+                    st.rerun()
 
 
 def show_last_receipt():
@@ -496,7 +717,8 @@ def page_profile():
     if is_owner():
         with tabs[2]:
             show(db.query(
-                "SELECT sa.availment_date, s.service_name AS service, sa.description, v.fee_amount AS fee, "
+                "SELECT sa.availment_date, s.service_name AS service, sa.description, sa.quantity AS qty, "
+                "sa.unit_price, v.fee_amount AS total, "
                 "v.total_paid, v.balance, v.due_date, IF(v.is_overdue, 'OVERDUE', '') AS flag "
                 "FROM service_availment sa JOIN service s ON s.service_id = sa.service_id "
                 "JOIN v_fee_balance v ON v.availment_id = sa.availment_id "
@@ -617,23 +839,30 @@ def page_money():
         cid = client_picker("svc")
         if cid:
             services = {r["service_name"]: r["service_id"] for r in
-                        db.query("SELECT service_id, service_name FROM service WHERE is_active = TRUE")}
+                        db.query("SELECT service_id, service_name FROM service WHERE is_active = TRUE "
+                                 "ORDER BY service_name")}
             cases = {"No case": None}
             for r in db.query("SELECT l.case_id, l.case_number, l.title FROM legal_case l "
                               "JOIN case_client cc ON cc.case_id = l.case_id WHERE cc.client_id = %s", (cid,)):
                 cases[f"{r['case_number']} - {r['title']}"] = r["case_id"]
             methods = {r["method_name"]: r["method_id"] for r in
                        db.query("SELECT method_id, method_name FROM payment_method")}
-            # Outside the form, so the payment fields appear as soon as it is ticked
+            # Outside the form, so the new-service box and the payment fields appear right away
+            choice, new_name = service_select("svc", services)
             paid_now = st.checkbox("Paid in full today (also record the payment)", key="svc_paid_now")
             with st.form("svc", clear_on_submit=True):
-                service = st.selectbox("Service", list(services))
                 case = st.selectbox("Case (optional)", list(cases))
                 when = st.date_input("Date", date.today())
                 desc = st.text_input("Description (for notarial work, the type of act, e.g. Affidavit)")
-                fee = st.number_input("Fee (PHP)", min_value=0.0, step=50.0, format="%.2f")
+                q1, q2, q3 = st.columns(3)
+                qty = q1.number_input("Qty", min_value=1, value=1, step=1)
+                unit = q2.number_input("Unit price (optional, this receipt only)", min_value=0.0, step=10.0,
+                                       value=None, format="%.2f")
+                fee_in = q3.number_input("Fee / total (PHP)", min_value=0.0, step=50.0, format="%.2f")
+                st.caption("Line total = Qty x Unit price. If Unit price is blank, the Fee / total is used as "
+                           "entered. A unit price is saved only on this receipt, never on the service.")
                 if paid_now:
-                    st.write("**Payment details** (the full fee is recorded as paid on the date above)")
+                    st.write("**Payment details** (the full total is recorded as paid on the date above)")
                     p1, p2 = st.columns(2)
                     method = p1.selectbox("Method", list(methods))
                     receipt = p2.text_input("Receipt number")
@@ -642,26 +871,28 @@ def page_money():
                     has_due = st.checkbox("Set a due date for the balance")
                     due = st.date_input("Due date", date.today())
                 if st.form_submit_button("Save service"):
+                    fee = line_total(qty, unit, fee_in)
                     if paid_now and (fee <= 0 or not receipt.strip()):
-                        st.error("To record it as paid, enter a fee above 0 and a receipt number.")
+                        st.error("To record it as paid, the total must be above 0 and a receipt number is needed.")
                     elif paid_now and db.query("SELECT 1 FROM payment WHERE receipt_no = %s", (receipt.strip(),)):
                         st.error("That receipt number is already used.")
                     elif not paid_now and has_due and due < when:
                         st.error("The due date cannot be earlier than the service date.")
                     else:
-                        new_id = save(
-                            "INSERT INTO service_availment (client_id, case_id, service_id, availment_date, "
-                            "description, fee_amount, due_date, created_by) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                            (cid, cases[case], services[service], when, desc or None, round(fee, 2),
-                             None if paid_now else (due if has_due else None), me()["user_id"]),
-                            "service_availment", service)
-                        if new_id and paid_now:
-                            pid = save("INSERT INTO payment (availment_id, method_id, payment_date, amount, "
-                                       "receipt_no, reference_no, received_by) "
-                                       "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                                       (new_id, methods[method], when, round(fee, 2), receipt.strip(),
-                                        ref.strip() or None, me()["user_id"]), "payment", receipt.strip())
+                        pay = ({"method_id": methods[method], "receipt_no": receipt.strip(),
+                                "reference_no": ref.strip() or None} if paid_now else None)
+                        try:
+                            _, pid, notice = save_service_record(
+                                cid, cases[case], choice, new_name, services, when, desc or None, int(qty),
+                                money(unit), fee, None if paid_now else (due if has_due else None), pay)
+                        except ValueError as e:
+                            st.error(str(e))
+                        except mysql.connector.Error as e:
+                            st.error(f"Could not save. Nothing was changed: {e.msg}")
+                        else:
+                            st.success("Saved.")
+                            if notice:
+                                st.info(notice)
                             if pid:
                                 st.session_state["last_receipt"] = pid
         show_last_receipt()
@@ -748,7 +979,9 @@ def page_money():
         else:
             options = {f"{r['receipt_no']} - {r['client']} - {peso(r['amount'])} ({r['payment_date']})": r["payment_id"]
                        for r in found}
-            render_receipt(options[st.selectbox("Choose a receipt", list(options), key="rcpt_pick")])
+            chosen = options[st.selectbox("Choose a receipt", list(options), key="rcpt_pick")]
+            render_receipt(chosen)
+            edit_receipt_line(chosen)
 
 
 def report(title, rows, filename):
@@ -780,10 +1013,11 @@ def page_reports():
     st.caption("Use the Download button for a spreadsheet, or your browser's Print (Ctrl+P) to print this page.")
     report("Most requested services and revenue per service", db.query(
         "SELECT s.service_name AS service, COUNT(DISTINCT sa.availment_id) AS times_availed, "
-        "COALESCE(SUM(p.amount), 0) AS revenue_collected FROM service s "
+        "(SELECT COALESCE(SUM(x.quantity), 0) FROM service_availment x WHERE x.service_id = s.service_id) "
+        "AS total_quantity, COALESCE(SUM(p.amount), 0) AS revenue_collected FROM service s "
         "LEFT JOIN service_availment sa ON sa.service_id = s.service_id "
         "LEFT JOIN payment p ON p.availment_id = sa.availment_id "
-        "GROUP BY s.service_name ORDER BY times_availed DESC"), "services.csv")
+        "GROUP BY s.service_id, s.service_name ORDER BY total_quantity DESC, times_availed DESC"), "services.csv")
     report("Monthly summary", summary_by("%Y-%m"), "monthly_summary.csv")
     report("Yearly summary", summary_by("%Y"), "yearly_summary.csv")
     report("Outstanding balances", db.query(
@@ -798,7 +1032,7 @@ def page_reports():
     month = c2.number_input("Month", 1, 12, date.today().month)
     rows = db.query(
         "SELECT sa.availment_date AS date, " + NAME + " AS client, "
-        "sa.description AS type_of_act, sa.fee_amount AS fee FROM service_availment sa "
+        "sa.description AS type_of_act, sa.quantity AS qty, sa.fee_amount AS total FROM service_availment sa "
         "JOIN client c ON c.client_id = sa.client_id JOIN service s ON s.service_id = sa.service_id "
         "WHERE s.service_name = 'Notarial service' AND YEAR(sa.availment_date) = %s "
         "AND MONTH(sa.availment_date) = %s ORDER BY sa.availment_date", (int(year), int(month)))
